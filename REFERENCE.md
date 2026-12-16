@@ -41,7 +41,8 @@ that is the composition-level contract.
 
 - Bundled as a lazy `window.__ModuleLoader__.load({ id, factory })` factory;
   `require('react')` only.
-- `inject: ['slots', 'sessions', 'uiSession', 'locale']`.
+- `inject: ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'locale']`（DSH 0.2.2-rc.2+ / 0.3 的
+  `uiSession.sessionStatus` 是独立子服务，需要和 `uiSession` 一起注入）。
 - Registers `shell.overlay` (`ctx.slots.inject('shell.overlay', () => …register)`),
   so it survives that slot's re-declaration.
 - Reads `ctx.uiSession.sessionStatus` through `useSyncExternalStore`. It carries

@@ -214,7 +214,7 @@ const plugin = loaded.factory((specifier) => {
   assert.equal(specifier, 'react', 'the bundle only requires react from the platform table')
   return ReactStub
 })
-assert.deepEqual(plugin.inject, ['slots', 'sessions', 'uiSession', 'locale'])
+assert.deepEqual(plugin.inject, ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'locale'])
 plugin.apply(ctx)
 
 assert.equal(localeDictionaries.length, 1, 'plugin registers its dictionaries once')
