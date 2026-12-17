@@ -4,28 +4,26 @@
  * The browser half decides when a session needs attention; this half owns the
  * one surface a plugin can actually put above other applications: a small
  * always-on-top window in its own process (`helper/alert-window.ps1`), fed
- * through a JSON file and reached over a local HTTP route the page posts to.
+ * through an atomic JSON state file and reached over a local HTTP route.
  *
  * Nothing here touches the model, the session log, or the approval decision.
  *
  * @module dsh-attention-notify
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Directory of this package. */
 const here = dirname(fileURLToPath(import.meta.url))
-/** Where the helper window and this plugin exchange state. */
-const stateDir = join(tmpdir(), 'dsh-attention-notify')
-/** The single alert document the helper polls. */
-const alertFile = join(stateDir, 'alert.json')
-/** Presence of this file asks the helper to exit. */
-const stopFile = join(stateDir, 'stop')
+/** Default directory where the helper window and this plugin exchange state. */
+const defaultStateDir = join(tmpdir(), 'dsh-attention-notify')
 /** Largest accepted request body. */
 const MAX_BODY_BYTES = 16 * 1024
+/** Pattern matching helper action files written on button clicks. */
+const ACTION_FILE_RE = /^action-.*\.json$/u
 
 /** Required service: the local HTTP server the Web client posts to. */
 export const inject = ['webServer']
@@ -93,19 +91,99 @@ function text(value, limit) {
   return typeof value === 'string' ? value.slice(0, limit) : ''
 }
 
+/** Clamp a positive integer field used for queue display. */
+function positiveInt(value, fallback) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 999 ? value : fallback
+}
+
+/** Write JSON via a temporary sibling file + rename so readers never see partial bytes. */
+function atomicWriteJson(filePath, payload) {
+  const json = JSON.stringify(payload)
+  const tempPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`
+  try {
+    writeFileSync(tempPath, json, 'utf8')
+    renameSync(tempPath, filePath)
+  } catch (error) {
+    rmSync(tempPath, { force: true })
+    if (error && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY')) {
+      writeFileSync(filePath, json, 'utf8')
+      return
+    }
+    throw error
+  }
+}
+
+/** Drain pending helper button actions in chronological filename order. */
+function takeActions(dir) {
+  let names
+  try {
+    names = readdirSync(dir)
+      .filter((name) => ACTION_FILE_RE.test(name))
+      .sort()
+  } catch {
+    return []
+  }
+  const actions = []
+  for (const name of names) {
+    const filePath = join(dir, name)
+    let raw = ''
+    try {
+      raw = readFileSync(filePath, 'utf8')
+    } catch {
+      continue
+    }
+    try {
+      rmSync(filePath, { force: true })
+    } catch {
+      /* ignore */
+    }
+    try {
+      const parsed = JSON.parse(raw)
+      const action = parsed && (parsed.action === 'open' || parsed.action === 'dismiss') ? parsed.action : ''
+      if (action === '') continue
+      actions.push({
+        action,
+        key: text(parsed.key, 120),
+        sessionId: text(parsed.sessionId, 120)
+      })
+    } catch {
+      /* ignore malformed action file */
+    }
+  }
+  return actions
+}
+
+/** Remove any leftover action files in the state directory. */
+function clearActions(dir) {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (ACTION_FILE_RE.test(name)) rmSync(join(dir, name), { force: true })
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
- * Register the alert route and own the helper window process.
+ * Create and register the attention-notify host service.
  * @param ctx - Host plugin context.
+ * @param options - Optional overrides for testing.
  */
-export function apply(ctx) {
+export function createHost(ctx, options = {}) {
+  const stateDir = options.stateDir ?? defaultStateDir
+  const alertFile = join(stateDir, 'alert.json')
+  const stopFile = join(stateDir, 'stop')
+  const platform = options.platform ?? process.platform
+  const spawnProcess = options.spawn ?? spawn
+  const enableHelper = options.enableHelper ?? true
+
   let helper
   let sequence = 0
 
   try {
     mkdirSync(stateDir, { recursive: true })
     rmSync(stopFile, { force: true })
-    // A jump file can only be left by a build that still had the feature.
-    rmSync(join(stateDir, 'jump.json'), { force: true })
+    clearActions(stateDir)
   } catch (error) {
     ctx.logger?.warn?.(error)
   }
@@ -122,7 +200,7 @@ export function apply(ctx) {
     sequence += 1
     const payload = { seq: sequence, visible, ...(alert ?? {}) }
     try {
-      writeFileSync(alertFile, JSON.stringify(payload), 'utf8')
+      atomicWriteJson(alertFile, payload)
     } catch (error) {
       ctx.logger?.warn?.(error)
     }
@@ -130,20 +208,37 @@ export function apply(ctx) {
 
   /** Start the helper window once, on the first alert that needs it. */
   const ensureHelper = () => {
-    if (helper !== undefined) return
+    if (helper !== undefined || !enableHelper) return
     // The topmost card is a WinForms window driven by Windows PowerShell. On
     // other platforms there is nothing to spawn: the route still answers with
     // `helper: false`, which makes the page fall back to the OS notification.
-    if (process.platform !== 'win32') return
+    if (platform !== 'win32') return
     const script = join(here, 'helper', 'alert-window.ps1')
     if (!existsSync(script)) {
       ctx.logger?.warn?.(new Error(`attention-notify: helper script missing at ${script}`))
       return
     }
     try {
-      helper = spawn(
+      helper = spawnProcess(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script, alertFile, stopFile, String(process.pid)],
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          script,
+          '-AlertFile',
+          alertFile,
+          '-StopFile',
+          stopFile,
+          '-OwnerPid',
+          String(process.pid),
+          '-ActionDir',
+          stateDir
+        ],
         { stdio: 'ignore', windowsHide: true }
       )
       helper.on('error', (error) => {
@@ -168,6 +263,10 @@ export function apply(ctx) {
         respond(response, 200, { ok: true, helper: helper !== undefined })
         return
       }
+      if (request.method === 'GET' && pathname === '/attention-notify/take-actions') {
+        respond(response, 200, { ok: true, actions: takeActions(stateDir) })
+        return
+      }
       if (request.method !== 'POST') {
         respond(response, 405, { ok: false, error: 'method not allowed' })
         return
@@ -190,8 +289,14 @@ export function apply(ctx) {
             return
           }
           const kind = body.kind === 'question' || body.kind === 'plan-review' || body.kind === 'done' ? body.kind : 'approval'
+          const queueTotal = positiveInt(body.queueTotal, 1)
+          const queueIndex = Math.min(positiveInt(body.queueIndex, 1), queueTotal)
           ensureHelper()
           publish(true, {
+            key: text(body.key, 120),
+            sessionId: text(body.sessionId, 120),
+            queueIndex,
+            queueTotal,
             title,
             body: detail,
             kind,
@@ -207,30 +312,40 @@ export function apply(ctx) {
     }
   })
 
-  ctx.effect(() => {
-    return () => {
-      try {
-        disposeRoute()
-      } catch (error) {
-        ctx.logger?.warn?.(error)
-      }
-      try {
-        writeFileSync(stopFile, '1')
-      } catch (error) {
-        ctx.logger?.warn?.(error)
-      }
-      try {
-        helper?.kill()
-      } catch {
-        /* the helper may already be gone */
-      }
-      helper = undefined
-      // Leave no alert text behind once the plugin itself goes away.
-      try {
-        rmSync(alertFile, { force: true })
-      } catch {
-        /* the file may already be gone */
-      }
+  const dispose = () => {
+    try {
+      disposeRoute()
+    } catch (error) {
+      ctx.logger?.warn?.(error)
     }
-  }, 'attention-notify: helper window and route')
+    try {
+      writeFileSync(stopFile, '1')
+    } catch (error) {
+      ctx.logger?.warn?.(error)
+    }
+    try {
+      helper?.kill()
+    } catch {
+      /* the helper may already be gone */
+    }
+    helper = undefined
+    // Leave no alert text or action files behind once the plugin goes away.
+    try {
+      rmSync(alertFile, { force: true })
+    } catch {
+      /* the file may already be gone */
+    }
+    clearActions(stateDir)
+  }
+
+  ctx.effect(() => dispose, 'attention-notify: helper window and route')
+  return { dispose, stateDir }
+}
+
+/**
+ * Register the alert route and own the helper window process.
+ * @param ctx - Host plugin context.
+ */
+export function apply(ctx) {
+  createHost(ctx)
 }

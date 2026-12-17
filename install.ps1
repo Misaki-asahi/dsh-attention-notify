@@ -74,7 +74,7 @@ Write-Host "  plugin_manager action=set_bundle target=$name enabled=true"
 Write-Host 'or restart DSH.'
 Write-Host ''
 Write-Host 'Verify:'
-Write-Host "  node `"$(Join-Path $target 'tests/render.test.mjs')`""
+Write-Host "  npm --prefix `"$target`" test"
 Write-Host '  then ask the running session a question; the card appears top-right.'
 Write-Host ''
 if ($env:OS -ne 'Windows_NT') {

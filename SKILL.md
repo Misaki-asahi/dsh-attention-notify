@@ -5,8 +5,8 @@ description: Install, verify, retune, or review the dsh-attention-notify plugin,
 
 # dsh-attention-notify
 
-A DSH plugin (host half + browser half + a native helper process) that tells the
-user a session needs them, on top of every other window.
+A DSH plugin (host half + browser half + a native helper process) that alerts the
+user when any session needs attention, on top of other windows.
 
 ## What it watches
 
@@ -27,71 +27,63 @@ retires itself after 12 s.
 
 1. **Always-on-top card** — a separate `powershell.exe` process runs
    `helper/alert-window.ps1` (WinForms, `WS_EX_TOPMOST`, `ShowWithoutActivation`),
-   shown on the primary screen's top-right corner. It never steals focus.
-2. **Chime** — two-note Web Audio in the page, unlocked on the first gesture.
-3. **In-app card** — `shell.overlay` slot; rendered only when the host window
-   is unavailable (non-Windows, route down), so a request never shows two cards.
-4. **Windows toast** — fallback when the host route is unreachable.
-5. **Repeat** — a still-pending request re-announces itself every 30 s (×3).
-6. **Completion ping** — `running: true → false` announces `已完成` once, so a
-   reply that lands while the user is elsewhere is not missed.
+   shown on the primary screen's top-right corner with a 1px themed border. It
+   never steals focus on show; pressing `Esc` when focused dismisses it.
+2. **Queueing** — multiple concurrent alerts queue with pending blockers
+   (`approval` / `question` / `plan-review`) ahead of `done` pings. The native
+   card displays `(1/N)` and automatically promotes the next item on dismiss/open.
+3. **Session jump** — clicking the primary button (or fallback OS toast)
+   raises DSH and calls `uiWorkspace.openSession(sessionId)` to switch directly to
+   the alerting session.
+4. **Chime** — Web Audio in the page, unlocked on the first gesture: two-note
+   chime for blockers, softer single-note chime for `done`.
+5. **Fallback** — `shell.overlay` card + Web `Notification` toast when the host
+   window is unavailable (non-Windows, route down).
+6. **Repeat** — unacknowledged pending blockers re-announce every 30 s (×3);
+   clicking "知道了" stops further repeats for that request key.
 
 ## Data flow
 
-```
-lib/client.js  --POST /attention-notify/notify-->  index.js (host)
-       |                                              | writes %TEMP%\dsh-attention-notify\alert.json
-       |                                              v
-       +-- chime, in-app card                  helper/alert-window.ps1 (polls, shows)
+```text
+lib/client.js  --POST /attention-notify/notify------->  index.js (atomic alert.json)
+       ^                                                    |
+       |                                                    v
+       +-------GET /attention-notify/take-actions<--  helper/alert-window.ps1 (action-*.json)
 ```
 
 The page reaches the host over a **relative** path: a browser hits the local
 server directly, and the desktop shell forwards unknown `dsh-app://app` paths to
-that same server with its cookie. No port discovery is needed.
+that same server with its cookie.
 
 ## Install
 
-**The plugin package is this skill's own base directory.** The skill tool reports
-it as `Base directory for this skill: …`; that directory already contains
-`package.json`, `index.js`, `lib/`, and `helper/`, so a skill install needs no
-separate clone:
+**The plugin package is this skill's own base directory.**
 
 ```powershell
 dsh plugin --profile desktop add "<the skill base directory>"
 ```
 
-On fresh machines the repository also ships `install.ps1` / `install.sh`, which
-clone into `<DSH_HOME>/skills/dsh-attention-notify`, run that same `dsh plugin
-add`, and print the reload step. Prefer them over hand-building the paths.
-
-On Windows the same directory also works from a skills junction. On
-macOS/Linux this installs the plugin fine — only the always-on-top card is
-missing (see Hard limits).
+On fresh machines, `install.ps1` / `install.sh` clone into
+`<DSH_HOME>/skills/dsh-attention-notify`, run `dsh plugin add`, and print the
+reload step.
 
 Check first: `plugin_manager action=list_bundles` — if `dsh-attention-notify`
-already lists a row, the plugin is installed and only the reload step applies.
-Reinstalling the same package from a different path is what produces
-`restart-required` / `package-moved`, so prefer one stable location.
+already lists a row, only the reload step applies. Never install the plugin from
+a second copy of these files (`restart-required` / `package-moved`).
 
-Then reload the host half once (the client half hot-reloads on its own):
+Reload the host half once (the client half hot-reloads on its own):
 
-```
+```text
 plugin_manager  action=set_bundle  target=dsh-attention-notify  enabled=false
 plugin_manager  action=set_bundle  target=dsh-attention-notify  enabled=true
 ```
 
-`restart-required` + `package-moved` means the bundle's resolved directory
-changed: restart DSH, or remove the bundle before adding it from another path.
-
-Never install the plugin *from a second copy* of these files: two paths with one
-package name is the only way to end up with a broken install.
-
 ## Verify
 
-1. Headless behavior test (no React, no browser):
+1. Run the automated test suite:
 
    ```powershell
-   node tests/render.test.mjs
+   npm test
    ```
 
 2. Host route alive — take the port from `Get-NetTCPConnection -State Listen`
@@ -107,35 +99,30 @@ package name is the only way to end up with a broken install.
    ```powershell
    Invoke-WebRequest http://127.0.0.1:<port>/attention-notify/notify -Method POST `
      -ContentType 'text/plain;charset=UTF-8' `
-     -Body '{"title":"t","body":"b","kind":"approval","kindLabel":"需要审批","openLabel":"切回 DSH","dismissLabel":"知道了"}'
+     -Body '{"key":"test:1","title":"t","body":"b","kind":"approval","kindLabel":"需要审批","openLabel":"切回会话","dismissLabel":"知道了"}'
    # {"ok":true,"helper":true}  — and the card appears top-right
    Invoke-WebRequest http://127.0.0.1:<port>/attention-notify/clear -Method POST -Body '{}'
    ```
-
-4. Confirm `topmost` with `GetWindowLong(hwnd, -20) & 0x8`, and that the DPI code
-   ran: the helper logs `dpi=… scale=…` when started with `-LogFile`.
 
 ## Troubleshooting
 
 | symptom | cause | fix |
 | --- | --- | --- |
-| no card at all, `alert.json` never changes | the page is not running this bundle | reload the page. The production desktop build has **no** Reload accelerator (`Ctrl+R` does nothing); quit and reopen DSH. A browser tab just needs `F5`. `F12` opens DevTools: `typeof __DSH_ATTENTION_NOTIFY__` is `"undefined"` when the client half is missing |
+| no card at all, `alert.json` never changes | the page is not running this bundle | reload the page (desktop production build has no `Ctrl+R`, restart DSH; browser tab `F5`). `typeof __DSH_ATTENTION_NOTIFY__` in DevTools confirms load |
 | `__DSH_ATTENTION_NOTIFY__.selftest()` resolves `false` | page→host channel down (route missing or wrong origin) | check `GET /attention-notify/ping`; reload the bundle |
 | no card, `{"ok":true,"helper":false}` | helper script missing or spawn failed | check `helper/alert-window.ps1` exists; run it by hand with `-LogFile` |
-| card appears but is invisible | it was hidden by a later `clear`, or a stale process | kill `powershell` helpers; the host respawns on the next alert |
-| text is blurry | process is DPI-unaware, Windows bitmap-scales the window | keep `AttentionDpi::Enable()` first; never create a window before it |
-| card is tiny on a 4K screen | scaling not applied | every pixel value must go through `S()` |
-| Chinese copy shows as boxes | script lost its ASCII-only rule, or JSON read without `-Encoding UTF8` | keep the `.ps1` ASCII; read the alert with `-Encoding UTF8` |
-| route answers 404 | host half not loaded | reload the bundle (see Install) |
-| no toast fallback | Windows notifications off / Focus Assist | expected; in-app card remains |
+| text is blurry | process is DPI-unaware | keep `AttentionDpi::Enable()` before creating any form |
+| Chinese copy shows as boxes | `.ps1` lost ASCII-only rule or JSON read without UTF-8 | keep `.ps1` ASCII-only; read JSON with `-Encoding UTF8` |
+| route answers 404 | host half not loaded | reload the bundle |
+| no toast fallback | OS notifications off / Focus Assist | expected; in-app card remains |
 
 ## Tuning
 
 | want | file | symbol |
 | --- | --- | --- |
-| size, fonts, colors, position | `helper/alert-window.ps1` | `S()`, `$cardWidth`, font sizes |
+| size, fonts, position | `helper/alert-window.ps1` | `S()`, `$cardWidth`, `$cardHeight` |
 | repeat cadence / count | `lib/client.js` | `REFRESH_MS`, `MAX_REFRESHES` |
-| card lifetime, card count | `lib/client.js` | `CARD_LIFETIME_MS`, `MAX_CARDS` |
+| done card lifetime / stack limit | `lib/client.js` | `DONE_LIFETIME_MS`, `MAX_CARDS` |
 | copy (zh/en) | `lib/client.js` | `zh`, `en` dictionaries |
 
 Client changes hot-reload in ~500 ms; `index.js` and `helper/` need a bundle
@@ -143,16 +130,11 @@ reload or an app restart.
 
 ## Hard limits
 
-- **The always-on-top card is Windows-only.** It is a WinForms window driven by
-  `powershell.exe`; the host half skips the spawn on other platforms and the
-  route answers `{"ok":true,"helper":false}`, so the page falls back to the OS
-  notification. Do not tell a macOS/Linux user they will get a topmost card.
-- This skill's own files are platform-neutral: installing it is just a directory
-  link (`mklink /J` on Windows, `ln -s` elsewhere).
-- Document Picture-in-Picture is **not implemented** by the bundled Electron:
-  `requestWindow()` rejects with `InvalidStateError: … Internal error: no window`.
-- Host plugins run inside `ELECTRON_RUN_AS_NODE`, so no `BrowserWindow` and no
-  `setAlwaysOnTop` — hence the separate helper process.
+- **The always-on-top card is Windows-only.** Non-Windows platforms skip helper
+  spawning and fall back to Web `Notification` + in-app card.
+- Document Picture-in-Picture is not implemented by the bundled Electron
+  (`InvalidStateError: Internal error: no window`).
+- Host plugins run inside `ELECTRON_RUN_AS_NODE`, so there is no `BrowserWindow`
+  API in `index.js`.
 
-See [REFERENCE.md](REFERENCE.md) for internals, the wire format, and the full
-runtime evidence.
+See [REFERENCE.md](REFERENCE.md) for wire format and implementation details.

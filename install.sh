@@ -50,7 +50,7 @@ Next: reload the host half once (the client half hot-reloads by itself):
 or restart DSH.
 
 Verify:
-  node "$TARGET/tests/render.test.mjs"
+  npm --prefix "$TARGET" test
 
 Note: the always-on-top card is Windows-only; elsewhere the plugin falls back
 to OS notifications plus the in-app card.

@@ -1,10 +1,13 @@
 {
   "name": "dsh-attention-notify",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "System-level always-on-top alert window for approvals, questions, and finished turns",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node tests/render.test.mjs && node tests/host.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js",
